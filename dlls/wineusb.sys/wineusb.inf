@@ -8,6 +8,7 @@ Wine=mfg_section
 
 [mfg_section]
 Wine USB bus driver=device_section,root\wineusb
+Wine SIUDI device=device_section,USB\VID_6244&PID_0591
 
 [device_section.Services]
 AddService = wineusb,0x2,svc_section

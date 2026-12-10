@@ -1197,6 +1197,7 @@ SOURCES = \
 	winternl.h \
 	wintrust.h \
 	winusb.h \
+	wineusb_ioctl.h \
 	winuser.h \
 	winuser.rh \
 	winver.h \

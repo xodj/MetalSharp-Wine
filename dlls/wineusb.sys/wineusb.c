@@ -36,8 +36,14 @@
 #include "wine/list.h"
 
 #include "unixlib.h"
+#include "wineusb_ioctl.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(wineusb);
+
+/* Device interface that Sunlite Suite3 opens for the SIUDI stick. It is registered
+ * only for vendor 0x6244, so other USB devices stay invisible to user mode. */
+static const GUID siudi_interface_guid =
+    {0xE3515C9C, 0x7998, 0x4407, {0xB3, 0x87, 0xF2, 0xB0, 0x9C, 0x64, 0x96, 0x96}};
 
 #ifdef __ASM_USE_FASTCALL_WRAPPER
 
@@ -84,6 +90,8 @@ struct usb_device
     struct unix_device *unix_device;
 
     LIST_ENTRY irp_list;
+
+    UNICODE_STRING interface_name;
 };
 
 static DRIVER_OBJECT *driver_obj;
@@ -125,6 +133,7 @@ static void add_unix_device(const struct usb_add_device_event *event)
     device->unix_device = event->device;
     InitializeListHead(&device->irp_list);
     device->removed = FALSE;
+    device->interface_name.Buffer = NULL;
 
     device->interface = event->interface;
     device->interface_index = event->interface_index;
@@ -175,11 +184,33 @@ static HANDLE event_thread;
 
 static void complete_irp(IRP *irp)
 {
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+
     EnterCriticalSection(&wineusb_cs);
     RemoveEntryList(&irp->Tail.Overlay.ListEntry);
     LeaveCriticalSection(&wineusb_cs);
 
     irp->IoStatus.Status = STATUS_SUCCESS;
+
+    /* User-mode requests own the URB built in get_descriptor(). Release it here,
+     * and report the URB's own status: transfer_cb() fills in UrbHeader.Status and
+     * the actual length, so a failed libusb transfer must not look successful. */
+    if (stack->MajorFunction == IRP_MJ_DEVICE_CONTROL)
+    {
+        URB *urb = stack->Parameters.Others.Argument1;
+
+        if (urb->UrbHeader.Status == USBD_STATUS_SUCCESS)
+        {
+            irp->IoStatus.Information = urb->UrbControlDescriptorRequest.TransferBufferLength;
+        }
+        else
+        {
+            irp->IoStatus.Status = STATUS_IO_DEVICE_ERROR;
+            irp->IoStatus.Information = 0;
+        }
+        ExFreePool(urb);
+    }
+
     IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
@@ -405,6 +436,15 @@ static void get_compatible_ids(const struct usb_device *device, struct string_bu
     append_id(buffer, L"");
 }
 
+static void get_container_id(const struct usb_device *device, struct string_buffer *buffer)
+{
+    /* Device-level fields only (no interface class), so all interface PDOs of one
+     * physical device report the same container ID. */
+    append_id(buffer, L"{%08x-%04x-%04x-%04x-%04x%08x}",
+            (device->vendor << 16) | device->product, device->busnum, device->portnum,
+            device->usbver, device->revision, 0u);
+}
+
 static NTSTATUS query_id(struct usb_device *device, IRP *irp, BUS_QUERY_ID_TYPE type)
 {
     struct string_buffer buffer = {0};
@@ -427,6 +467,10 @@ static NTSTATUS query_id(struct usb_device *device, IRP *irp, BUS_QUERY_ID_TYPE 
 
         case BusQueryCompatibleIDs:
             get_compatible_ids(device, &buffer);
+            break;
+
+        case BusQueryContainerID:
+            get_container_id(device, &buffer);
             break;
 
         default:
@@ -480,6 +524,16 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
         }
 
         case IRP_MN_START_DEVICE:
+            /* Expose the SIUDI PDO to user mode. A failure here is logged but does not
+             * stop the device from starting, so kernel-mode URBs keep working. */
+            if (device->vendor == 0x6244)
+            {
+                if ((ret = IoRegisterDeviceInterface(device_obj, &siudi_interface_guid, NULL,
+                        &device->interface_name)))
+                    ERR("Failed to register device interface, status %#lx.\n", ret);
+                else
+                    IoSetDeviceInterfaceState(&device->interface_name, TRUE);
+            }
             ret = STATUS_SUCCESS;
             break;
 
@@ -498,6 +552,12 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
         case IRP_MN_REMOVE_DEVICE:
             assert(device->removed);
             remove_pending_irps(device);
+
+            if (device->interface_name.Buffer)
+            {
+                IoSetDeviceInterfaceState(&device->interface_name, FALSE);
+                RtlFreeUnicodeString(&device->interface_name);
+            }
 
             destroy_unix_device(device->unix_device);
 
@@ -670,6 +730,113 @@ static NTSTATUS WINAPI driver_internal_ioctl(DEVICE_OBJECT *device_obj, IRP *irp
     return status;
 }
 
+static NTSTATUS get_descriptor(struct usb_device *device, IRP *irp)
+{
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+    ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    struct wineusb_get_descriptor_request req;
+    BYTE *buffer = irp->AssociatedIrp.SystemBuffer;
+    NTSTATUS status;
+    URB *urb;
+
+    /* METHOD_BUFFERED: input and output share the system buffer, so copy the
+     * request out before the descriptor is written over it. */
+    if (in_len < sizeof(req))
+        return STATUS_BUFFER_TOO_SMALL;
+    memcpy(&req, buffer, sizeof(req));
+    if (!req.length || out_len < req.length)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    if (!(urb = ExAllocatePool(PagedPool, sizeof(*urb))))
+        return STATUS_NO_MEMORY;
+    RtlZeroMemory(urb, sizeof(*urb));
+    urb->UrbHeader.Length = sizeof(urb->UrbControlDescriptorRequest);
+    urb->UrbHeader.Function = URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE;
+    urb->UrbControlDescriptorRequest.DescriptorType = req.type;
+    urb->UrbControlDescriptorRequest.Index = req.index;
+    urb->UrbControlDescriptorRequest.LanguageId = req.language_id;
+    urb->UrbControlDescriptorRequest.TransferBufferLength = req.length;
+    urb->UrbControlDescriptorRequest.TransferBuffer = buffer;
+
+    /* usb_submit_urb() reads the URB from the current stack location, and
+     * complete_irp() frees it once the transfer has finished. */
+    stack->Parameters.Others.Argument1 = urb;
+    status = usb_submit_urb(device, irp);
+    if (status != STATUS_PENDING)
+        ExFreePool(urb);
+    return status;
+}
+
+static NTSTATUS WINAPI driver_device_control(DEVICE_OBJECT *device_obj, IRP *irp)
+{
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    struct usb_device *device = device_obj->DeviceExtension;
+    NTSTATUS status;
+    BOOL removed;
+
+    TRACE("device_obj %p, irp %p, code %#lx.\n", device_obj, irp, code);
+
+    if (device_obj == bus_fdo)
+        status = STATUS_INVALID_DEVICE_REQUEST;
+    else
+    {
+        EnterCriticalSection(&wineusb_cs);
+        removed = device->removed;
+        LeaveCriticalSection(&wineusb_cs);
+
+        if (removed)
+            status = STATUS_DELETE_PENDING;
+        else if (code == IOCTL_WINEUSB_GET_DESCRIPTOR)
+            status = get_descriptor(device, irp);
+        else
+            status = STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    if (status != STATUS_PENDING)
+    {
+        irp->IoStatus.Status = status;
+        irp->IoStatus.Information = 0;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    }
+    return status;
+}
+
+static NTSTATUS WINAPI driver_create(DEVICE_OBJECT *device_obj, IRP *irp)
+{
+    struct usb_device *device = device_obj->DeviceExtension;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    TRACE("device_obj %p, irp %p.\n", device_obj, irp);
+
+    /* Only the PDOs are openable; the bus FDO is not. */
+    if (device_obj == bus_fdo)
+        status = STATUS_INVALID_DEVICE_REQUEST;
+    else
+    {
+        EnterCriticalSection(&wineusb_cs);
+        if (device->removed)
+            status = STATUS_DELETE_PENDING;
+        LeaveCriticalSection(&wineusb_cs);
+    }
+
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
+static NTSTATUS WINAPI driver_close(DEVICE_OBJECT *device_obj, IRP *irp)
+{
+    TRACE("device_obj %p, irp %p.\n", device_obj, irp);
+
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = 0;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *pdo)
 {
     NTSTATUS ret;
@@ -711,6 +878,9 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
     driver->DriverUnload = driver_unload;
     driver->MajorFunction[IRP_MJ_PNP] = driver_pnp;
     driver->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = driver_internal_ioctl;
+    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = driver_device_control;
+    driver->MajorFunction[IRP_MJ_CREATE] = driver_create;
+    driver->MajorFunction[IRP_MJ_CLOSE] = driver_close;
 
     return STATUS_SUCCESS;
 }
