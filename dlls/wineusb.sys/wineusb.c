@@ -65,6 +65,13 @@ __ASM_STDCALL_FUNC( wrap_fastcall_func1, 8,
 
 DECLARE_CRITICAL_SECTION(wineusb_cs);
 
+/* Interface GUID the SIUDI driver (siudi-stick.inf) registers for its devices. */
+static const GUID siudi_interface_guid = {0xE3515C9C,0x7998,0x4407,{0xB3,0x87,0xF2,0xB0,0x9C,0x64,0x96,0x96}};
+
+/* Private IOCTL for user-mode WinUsb. The input and output buffers hold a URB
+ * followed by its data buffer; the URB is completed in place. */
+#define IOCTL_WINEUSB_SUBMIT_URB CTL_CODE(FILE_DEVICE_USB, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 static struct list device_list = LIST_INIT(device_list);
 
 struct usb_device
@@ -73,6 +80,7 @@ struct usb_device
     BOOL removed;
 
     DEVICE_OBJECT *device_obj;
+    UNICODE_STRING siudi_symlink;
 
     bool interface;
     int16_t interface_index;
@@ -125,6 +133,7 @@ static void add_unix_device(const struct usb_add_device_event *event)
     device->unix_device = event->device;
     InitializeListHead(&device->irp_list);
     device->removed = FALSE;
+    device->siudi_symlink.Buffer = NULL;
 
     device->interface = event->interface;
     device->interface_index = event->interface_index;
@@ -175,11 +184,25 @@ static HANDLE event_thread;
 
 static void complete_irp(IRP *irp)
 {
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+
     EnterCriticalSection(&wineusb_cs);
     RemoveEntryList(&irp->Tail.Overlay.ListEntry);
     LeaveCriticalSection(&wineusb_cs);
 
-    irp->IoStatus.Status = STATUS_SUCCESS;
+    if (stack->MajorFunction == IRP_MJ_DEVICE_CONTROL)
+    {
+        /* User-mode requests see the URB result in their buffer, and the
+         * IRP status reflects whether the transfer succeeded. */
+        URB *urb = stack->Parameters.Others.Argument1;
+
+        irp->IoStatus.Status = urb->UrbHeader.Status == USBD_STATUS_SUCCESS
+                ? STATUS_SUCCESS : STATUS_IO_DEVICE_ERROR;
+    }
+    else
+    {
+        irp->IoStatus.Status = STATUS_SUCCESS;
+    }
     IoCompleteRequest(irp, IO_NO_INCREMENT);
 }
 
@@ -480,6 +503,9 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
         }
 
         case IRP_MN_START_DEVICE:
+            if (device->vendor == 0x6244 && IoRegisterDeviceInterface(device_obj, &siudi_interface_guid, NULL,
+                    &device->siudi_symlink) == STATUS_SUCCESS)
+                IoSetDeviceInterfaceState(&device->siudi_symlink, TRUE);
             ret = STATUS_SUCCESS;
             break;
 
@@ -499,6 +525,12 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
             assert(device->removed);
             remove_pending_irps(device);
 
+            if (device->siudi_symlink.Buffer)
+            {
+                IoSetDeviceInterfaceState(&device->siudi_symlink, FALSE);
+                RtlFreeUnicodeString(&device->siudi_symlink);
+            }
+
             destroy_unix_device(device->unix_device);
 
             IoDeleteDevice(device->device_obj);
@@ -516,6 +548,15 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
     irp->IoStatus.Status = ret;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
     return ret;
+}
+
+static NTSTATUS WINAPI driver_create_close(DEVICE_OBJECT *device, IRP *irp)
+{
+    TRACE("device %p, irp %p.\n", device, irp);
+    irp->IoStatus.Status = STATUS_SUCCESS;
+    irp->IoStatus.Information = FILE_OPENED;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS WINAPI driver_pnp(DEVICE_OBJECT *device, IRP *irp)
@@ -561,6 +602,7 @@ static NTSTATUS usb_submit_urb(struct usb_device *device, IRP *irp)
         case URB_FUNCTION_SYNC_RESET_PIPE_AND_CLEAR_STALL:
         case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
         case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
+        case URB_FUNCTION_CONTROL_TRANSFER:
         case URB_FUNCTION_SELECT_CONFIGURATION:
         case URB_FUNCTION_VENDOR_DEVICE:
         case URB_FUNCTION_VENDOR_INTERFACE:
@@ -577,6 +619,16 @@ static NTSTATUS usb_submit_urb(struct usb_device *device, IRP *irp)
                 case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
                 {
                     struct _URB_BULK_OR_INTERRUPT_TRANSFER *req = &urb->UrbBulkOrInterruptTransfer;
+                    if (req->TransferBufferMDL)
+                        params.transfer_buffer = MmGetSystemAddressForMdlSafe(req->TransferBufferMDL, NormalPagePriority);
+                    else
+                        params.transfer_buffer = req->TransferBuffer;
+                    break;
+                }
+
+                case URB_FUNCTION_CONTROL_TRANSFER:
+                {
+                    struct _URB_CONTROL_TRANSFER *req = &urb->UrbControlTransfer;
                     if (req->TransferBufferMDL)
                         params.transfer_buffer = MmGetSystemAddressForMdlSafe(req->TransferBufferMDL, NormalPagePriority);
                     else
@@ -630,6 +682,78 @@ static NTSTATUS usb_submit_urb(struct usb_device *device, IRP *irp)
     return STATUS_NOT_IMPLEMENTED;
 }
 
+/* Points the URB's data buffer at the data area that follows the URB in the
+ * system buffer. Rejects a transfer longer than the data supplied. */
+static NTSTATUS fixup_user_urb(URB *urb, BYTE *data, ULONG data_len)
+{
+    ULONG *length;
+    PVOID *buffer;
+    PMDL *mdl;
+
+    switch (urb->UrbHeader.Function)
+    {
+        case URB_FUNCTION_BULK_OR_INTERRUPT_TRANSFER:
+            length = &urb->UrbBulkOrInterruptTransfer.TransferBufferLength;
+            buffer = &urb->UrbBulkOrInterruptTransfer.TransferBuffer;
+            mdl = &urb->UrbBulkOrInterruptTransfer.TransferBufferMDL;
+            break;
+
+        case URB_FUNCTION_CONTROL_TRANSFER:
+            length = &urb->UrbControlTransfer.TransferBufferLength;
+            buffer = &urb->UrbControlTransfer.TransferBuffer;
+            mdl = &urb->UrbControlTransfer.TransferBufferMDL;
+            break;
+
+        case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
+            length = &urb->UrbControlDescriptorRequest.TransferBufferLength;
+            buffer = &urb->UrbControlDescriptorRequest.TransferBuffer;
+            mdl = &urb->UrbControlDescriptorRequest.TransferBufferMDL;
+            break;
+
+        case URB_FUNCTION_VENDOR_DEVICE:
+        case URB_FUNCTION_VENDOR_INTERFACE:
+        case URB_FUNCTION_VENDOR_ENDPOINT:
+            length = &urb->UrbControlVendorClassRequest.TransferBufferLength;
+            buffer = &urb->UrbControlVendorClassRequest.TransferBuffer;
+            mdl = &urb->UrbControlVendorClassRequest.TransferBufferMDL;
+            break;
+
+        default:
+            /* Requests without a data buffer. */
+            return STATUS_SUCCESS;
+    }
+
+    if (*length > data_len)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    *mdl = NULL;
+    *buffer = data;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS usb_submit_user_urb(struct usb_device *device, IRP *irp)
+{
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+    ULONG in_len = stack->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG out_len = stack->Parameters.DeviceIoControl.OutputBufferLength;
+    ULONG buf_len = in_len < out_len ? in_len : out_len;
+    BYTE *buffer = irp->AssociatedIrp.SystemBuffer;
+    NTSTATUS status;
+    URB *urb;
+
+    if (buf_len < sizeof(*urb))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    urb = (URB *)buffer;
+    if ((status = fixup_user_urb(urb, buffer + sizeof(*urb), buf_len - sizeof(*urb))))
+        return status;
+
+    /* For buffered I/O the whole buffer is copied back to user mode on completion. */
+    irp->IoStatus.Information = buf_len;
+    stack->Parameters.Others.Argument1 = urb;
+    return usb_submit_urb(device, irp);
+}
+
 static NTSTATUS WINAPI driver_internal_ioctl(DEVICE_OBJECT *device_obj, IRP *irp)
 {
     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
@@ -660,6 +784,45 @@ static NTSTATUS WINAPI driver_internal_ioctl(DEVICE_OBJECT *device_obj, IRP *irp
         default:
             FIXME("Unhandled ioctl %#lx (device %#lx, access %#lx, function %#lx, method %#lx).\n",
                     code, code >> 16, (code >> 14) & 3, (code >> 2) & 0xfff, code & 3);
+    }
+
+    if (status != STATUS_PENDING)
+    {
+        irp->IoStatus.Status = status;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+    }
+    return status;
+}
+
+static NTSTATUS WINAPI driver_device_control(DEVICE_OBJECT *device_obj, IRP *irp)
+{
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+    ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
+    struct usb_device *device = device_obj->DeviceExtension;
+    NTSTATUS status = STATUS_NOT_IMPLEMENTED;
+    BOOL removed;
+
+    TRACE("device_obj %p, irp %p, code %#lx.\n", device_obj, irp, code);
+
+    EnterCriticalSection(&wineusb_cs);
+    removed = device->removed;
+    LeaveCriticalSection(&wineusb_cs);
+
+    if (removed)
+    {
+        irp->IoStatus.Status = STATUS_DELETE_PENDING;
+        IoCompleteRequest(irp, IO_NO_INCREMENT);
+        return STATUS_DELETE_PENDING;
+    }
+
+    switch (code)
+    {
+        case IOCTL_WINEUSB_SUBMIT_URB:
+            status = usb_submit_user_urb(device, irp);
+            break;
+
+        default:
+            FIXME("Unhandled ioctl %#lx.\n", code);
     }
 
     if (status != STATUS_PENDING)
@@ -710,7 +873,10 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
     driver->DriverExtension->AddDevice = driver_add_device;
     driver->DriverUnload = driver_unload;
     driver->MajorFunction[IRP_MJ_PNP] = driver_pnp;
+    driver->MajorFunction[IRP_MJ_CREATE] = driver_create_close;
+    driver->MajorFunction[IRP_MJ_CLOSE] = driver_create_close;
     driver->MajorFunction[IRP_MJ_INTERNAL_DEVICE_CONTROL] = driver_internal_ioctl;
+    driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = driver_device_control;
 
     return STATUS_SUCCESS;
 }

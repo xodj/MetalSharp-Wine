@@ -1,14 +1,14 @@
 @ stub WinUsb_AbortPipe
-@ stub WinUsb_ControlTransfer
+@ stdcall WinUsb_ControlTransfer(ptr int64 ptr long ptr ptr)
 @ stub WinUsb_FlushPipe
 @ stdcall WinUsb_Free(ptr)
 @ stub WinUsb_GetAssociatedInterface
 @ stub WinUsb_GetCurrentAlternateSetting
-@ stub WinUsb_GetDescriptor
+@ stdcall WinUsb_GetDescriptor(ptr long long long ptr long ptr)
 @ stub WinUsb_GetOverlappedResult
 @ stub WinUsb_GetPipePolicy
 @ stub WinUsb_GetPowerPolicy
-@ stub WinUsb_Initialize
+@ stdcall WinUsb_Initialize(ptr ptr)
 @ stub WinUsb_ParseConfigurationDescriptor
 @ stub WinUsb_ParseDescriptors
 @ stub WinUsb_QueryDeviceInformation
@@ -17,6 +17,6 @@
 @ stub WinUsb_ReadPipe
 @ stub WinUsb_ResetPipe
 @ stub WinUsb_SetCurrentAlternateSetting
-@ stub WinUsb_SetPipePolicy
+@ stdcall WinUsb_SetPipePolicy(ptr long long long ptr)
 @ stub WinUsb_SetPowerPolicy
 @ stub WinUsb_WritePipe
