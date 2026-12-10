@@ -28,6 +28,7 @@
 #include <libusb.h>
 #include <pthread.h>
 #include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winternl.h"
 #include "ddk/wdm.h"
@@ -361,9 +362,17 @@ static void LIBUSB_CALL transfer_cb(struct libusb_transfer *transfer)
                 break;
             }
 
+            case URB_FUNCTION_CONTROL_TRANSFER:
+            {
+                struct _URB_CONTROL_TRANSFER *req = &urb->UrbControlTransfer;
+                req->TransferBufferLength = transfer->actual_length;
+                if (req->TransferFlags & USBD_TRANSFER_DIRECTION_IN)
+                    memcpy(transfer_buffer, libusb_control_transfer_get_data(transfer), transfer->actual_length);
+                break;
+            }
+
             case URB_FUNCTION_VENDOR_DEVICE:
             case URB_FUNCTION_VENDOR_INTERFACE:
-            case URB_FUNCTION_VENDOR_ENDPOINT:
             {
                 struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST *req = &urb->UrbControlVendorClassRequest;
                 req->TransferBufferLength = transfer->actual_length;
@@ -459,12 +468,12 @@ static NTSTATUS usb_submit_urb(void *args)
             if (pipe.type == UsbdPipeTypeBulk)
             {
                 libusb_fill_bulk_transfer(transfer, handle, pipe.endpoint,
-                        params->transfer_buffer, req->TransferBufferLength, transfer_cb, transfer_ctx, 0);
+                        params->transfer_buffer, req->TransferBufferLength, transfer_cb, transfer_ctx, params->timeout);
             }
             else if (pipe.type == UsbdPipeTypeInterrupt)
             {
                 libusb_fill_interrupt_transfer(transfer, handle, pipe.endpoint,
-                        params->transfer_buffer, req->TransferBufferLength, transfer_cb, transfer_ctx, 0);
+                        params->transfer_buffer, req->TransferBufferLength, transfer_cb, transfer_ctx, params->timeout);
             }
             else
             {
@@ -531,6 +540,19 @@ static NTSTATUS usb_submit_urb(void *args)
              * we should skip setting that if and only if the configuration is
              * already active? */
 
+            if (req->Interface.Length)
+            {
+                libusb_set_auto_detach_kernel_driver(handle, 1);
+                if ((ret = libusb_claim_interface(handle, req->Interface.InterfaceNumber)) < 0)
+                {
+                    WARN("Failed to claim interface %u: %s\n", req->Interface.InterfaceNumber, libusb_strerror(ret));
+                }
+                else if (req->Interface.AlternateSetting
+                        && (ret = libusb_set_interface_alt_setting(handle,
+                        req->Interface.InterfaceNumber, req->Interface.AlternateSetting)) < 0)
+                    ERR("Failed to set alternate setting: %s\n", libusb_strerror(ret));
+            }
+
             for (i = 0; i < req->Interface.NumberOfPipes; ++i)
             {
                 USBD_PIPE_INFORMATION *pipe = &req->Interface.Pipes[i];
@@ -540,9 +562,45 @@ static NTSTATUS usb_submit_urb(void *args)
             return STATUS_SUCCESS;
         }
 
+        case URB_FUNCTION_CONTROL_TRANSFER:
+        {
+            struct _URB_CONTROL_TRANSFER *req = &urb->UrbControlTransfer;
+            struct transfer_ctx *transfer_ctx;
+            unsigned char *buffer;
+
+            if (!(transfer_ctx = calloc(1, sizeof(*transfer_ctx))))
+                return STATUS_NO_MEMORY;
+            transfer_ctx->irp = irp;
+            transfer_ctx->transfer_buffer = params->transfer_buffer;
+
+            if (!(transfer = libusb_alloc_transfer(0)))
+            {
+                free(transfer_ctx);
+                return STATUS_NO_MEMORY;
+            }
+            irp->Tail.Overlay.DriverContext[0] = transfer;
+
+            if (!(buffer = malloc(sizeof(struct libusb_control_setup) + req->TransferBufferLength)))
+            {
+                free(transfer_ctx);
+                libusb_free_transfer(transfer);
+                return STATUS_NO_MEMORY;
+            }
+
+            memcpy(buffer, req->SetupPacket, LIBUSB_CONTROL_SETUP_SIZE);
+            if (!(req->TransferFlags & USBD_TRANSFER_DIRECTION_IN))
+                memcpy(buffer + LIBUSB_CONTROL_SETUP_SIZE, params->transfer_buffer, req->TransferBufferLength);
+            libusb_fill_control_transfer(transfer, handle, buffer, transfer_cb, transfer_ctx, params->timeout);
+            transfer->flags = LIBUSB_TRANSFER_FREE_BUFFER | LIBUSB_TRANSFER_FREE_TRANSFER;
+            ret = libusb_submit_transfer(transfer);
+            if (ret < 0)
+                ERR("Failed to submit control transfer: %s\n", libusb_strerror(ret));
+
+            return STATUS_PENDING;
+        }
+
         case URB_FUNCTION_VENDOR_DEVICE:
         case URB_FUNCTION_VENDOR_INTERFACE:
-        case URB_FUNCTION_VENDOR_ENDPOINT:
         {
             struct _URB_CONTROL_VENDOR_OR_CLASS_REQUEST *req = &urb->UrbControlVendorClassRequest;
             uint8_t req_type = LIBUSB_REQUEST_TYPE_VENDOR;
@@ -556,10 +614,8 @@ static NTSTATUS usb_submit_urb(void *args)
 
             if (urb->UrbHeader.Function == URB_FUNCTION_VENDOR_DEVICE)
                 req_type |= LIBUSB_RECIPIENT_DEVICE;
-            else if (urb->UrbHeader.Function == URB_FUNCTION_VENDOR_INTERFACE)
-                req_type |= LIBUSB_RECIPIENT_INTERFACE;
             else
-                req_type |= LIBUSB_RECIPIENT_ENDPOINT;
+                req_type |= LIBUSB_RECIPIENT_INTERFACE;
 
             if (req->TransferFlags & USBD_TRANSFER_DIRECTION_IN)
                 req_type |= LIBUSB_ENDPOINT_IN;
