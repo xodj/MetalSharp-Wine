@@ -186,6 +186,7 @@ static NTSTATUS get_device_instance_id( DEVICE_OBJECT *device, WCHAR *buffer )
     }
 
     wcscpy( buffer, pdo_dev->device_instance_id );
+    WARN("PDOTRACE get_id dev %p pdo %p id %s\n", device, pdo_dev, debugstr_w(buffer));
     TRACE("Returning ID %s.\n", debugstr_w(buffer));
 
     return STATUS_SUCCESS;

@@ -135,6 +135,7 @@ static void add_unix_device(const struct usb_add_device_event *event)
 
     device = device_obj->DeviceExtension;
     device->device_obj = device_obj;
+    WARN("PDOTRACE add_unix_device device_obj %p ext %p unix %p iface %d idx %d\n", device_obj, device, event->device, event->interface, event->interface_index);
     device->unix_device = event->device;
     InitializeListHead(&device->irp_list);
     device->removed = FALSE;
@@ -490,6 +491,7 @@ static NTSTATUS pdo_pnp(DEVICE_OBJECT *device_obj, IRP *irp)
         }
 
         case IRP_MN_START_DEVICE:
+            WARN("PDOTRACE START device_obj %p ext %p unix %p iface %d idx %d\n", device_obj, device, device->unix_device, device->interface, device->interface_index);
             register_device_interfaces(device);
             ret = STATUS_SUCCESS;
             break;
@@ -1082,6 +1084,7 @@ static void register_device_interfaces(struct usb_device *device)
     WCHAR buffer[128];
 
     TRACE("Registering interfaces for device %p.\n", device);
+    WARN("PDOTRACE register_device_interfaces dev %p unix %p idx %d\n", device, device->unix_device, device->interface_index);
     register_interface(device, &guid_devinterface_usb_device);
 
     if (!IoOpenDeviceRegistryKey(device->device_obj, PLUGPLAY_REGKEY_DEVICE, KEY_READ, &key))
