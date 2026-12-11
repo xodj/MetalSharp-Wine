@@ -354,6 +354,15 @@ static void LIBUSB_CALL transfer_cb(struct libusb_transfer *transfer)
                 urb->UrbBulkOrInterruptTransfer.TransferBufferLength = transfer->actual_length;
                 break;
 
+            case URB_FUNCTION_CONTROL_TRANSFER:
+            {
+                struct _URB_CONTROL_TRANSFER *req = &urb->UrbControlTransfer;
+                req->TransferBufferLength = transfer->actual_length;
+                if (req->TransferFlags & USBD_TRANSFER_DIRECTION_IN)
+                    memcpy(transfer_buffer, libusb_control_transfer_get_data(transfer), transfer->actual_length);
+                break;
+            }
+
             case URB_FUNCTION_GET_DESCRIPTOR_FROM_DEVICE:
             {
                 struct _URB_CONTROL_DESCRIPTOR_REQUEST *req = &urb->UrbControlDescriptorRequest;
@@ -525,6 +534,53 @@ static NTSTATUS usb_submit_urb(void *args)
             ret = libusb_submit_transfer(transfer);
             if (ret < 0)
                 ERR("Failed to submit GET_DESCRIPTOR transfer: %s\n", libusb_strerror(ret));
+
+            return STATUS_PENDING;
+        }
+
+        case URB_FUNCTION_CONTROL_TRANSFER:
+        {
+            struct _URB_CONTROL_TRANSFER *req = &urb->UrbControlTransfer;
+            struct transfer_ctx *transfer_ctx;
+            unsigned char *buffer;
+            uint8_t req_type = req->SetupPacket[0];
+            uint8_t request = req->SetupPacket[1];
+            uint16_t value = req->SetupPacket[2] | (req->SetupPacket[3] << 8);
+            uint16_t index = req->SetupPacket[4] | (req->SetupPacket[5] << 8);
+
+            if (!(transfer_ctx = calloc(1, sizeof(*transfer_ctx))))
+                return STATUS_NO_MEMORY;
+            transfer_ctx->irp = irp;
+            transfer_ctx->transfer_buffer = params->transfer_buffer;
+
+            if (!(transfer = libusb_alloc_transfer(0)))
+            {
+                free(transfer_ctx);
+                return STATUS_NO_MEMORY;
+            }
+            irp->Tail.Overlay.DriverContext[0] = transfer;
+
+            if (!(buffer = malloc(LIBUSB_CONTROL_SETUP_SIZE + req->TransferBufferLength)))
+            {
+                free(transfer_ctx);
+                libusb_free_transfer(transfer);
+                return STATUS_NO_MEMORY;
+            }
+
+            libusb_fill_control_setup(buffer, req_type, request, value, index, req->TransferBufferLength);
+            if (!(req_type & LIBUSB_ENDPOINT_IN))
+                memcpy(buffer + LIBUSB_CONTROL_SETUP_SIZE, params->transfer_buffer, req->TransferBufferLength);
+            libusb_fill_control_transfer(transfer, handle, buffer, transfer_cb, transfer_ctx, 0);
+            transfer->flags = LIBUSB_TRANSFER_FREE_BUFFER | LIBUSB_TRANSFER_FREE_TRANSFER;
+            ret = libusb_submit_transfer(transfer);
+            if (ret < 0)
+            {
+                ERR("Failed to submit control transfer: %s\n", libusb_strerror(ret));
+                free(buffer);
+                free(transfer_ctx);
+                libusb_free_transfer(transfer);
+                return STATUS_UNSUCCESSFUL;
+            }
 
             return STATUS_PENDING;
         }
