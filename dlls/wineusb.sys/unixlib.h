@@ -62,6 +62,7 @@ struct usb_submit_urb_params
     struct unix_device *device;
     IRP *irp;
     void *transfer_buffer;
+    unsigned int timeout;
 };
 
 struct usb_cancel_transfer_params
