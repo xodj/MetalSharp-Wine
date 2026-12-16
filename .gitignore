@@ -15,3 +15,4 @@ signing/
 /src/mesa/
 /install-x86_64/
 .DS_Store
+/build_x86_64
