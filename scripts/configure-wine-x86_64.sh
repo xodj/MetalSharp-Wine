@@ -37,7 +37,7 @@ $S/configure --build=x86_64-apple-darwin --host=x86_64-apple-darwin --enable-arc
   --with-coreaudio --with-cups --with-ffmpeg --with-freetype --with-gettext --with-gnutls --with-gstreamer \
   --with-mingw --with-opencl --with-pcap --with-pthread --with-sdl --with-vulkan \
   --without-alsa --without-capi --without-dbus --without-gphoto --without-inotify --without-krb5 --without-netapi \
-  --without-oss --without-pulse --without-sane --without-udev --without-usb --without-v4l2 --without-wayland --without-x \
+  --without-oss --without-pulse --without-sane --without-udev --with-usb --without-v4l2 --without-wayland --without-x \
   LDFLAGS="-L$L" \
   CC="clang -arch x86_64 -mmacosx-version-min=15.0" CXX="clang++ -arch x86_64 -mmacosx-version-min=15.0" \
   CPP="clang -arch x86_64 -mmacosx-version-min=15.0 -E" \
@@ -46,6 +46,8 @@ $S/configure --build=x86_64-apple-darwin --host=x86_64-apple-darwin --enable-arc
   FFMPEG_CFLAGS="-I$MEDIA/include" FFMPEG_LIBS="-L$MEDIA/lib -lavformat -lavcodec -lavutil" \
   GSTREAMER_CFLAGS="$(PKG_CONFIG_PATH=$MEDIA/lib/pkgconfig pkg-config --cflags gstreamer-video-1.0 gstreamer-audio-1.0 gstreamer-tag-1.0)" \
   GSTREAMER_LIBS="-L$MEDIA/lib -lgstvideo-1.0 -lgstaudio-1.0 -lgsttag-1.0 -lgstbase-1.0 -lgstreamer-1.0 -lgobject-2.0 -lglib-2.0 -lgio-2.0 -lintl" \
+  USB_CFLAGS="$(PKG_CONFIG_PATH=$MEDIA/lib/pkgconfig pkg-config --cflags libusb-1.0)" \
+  USB_LIBS="-L$MEDIA/lib -lusb-1.0" \
   SDL2_CFLAGS="-I$ROOT/deps/prefix/include/SDL2" SDL2_LIBS="-L$L -lSDL2" \
   > $B/configure.log 2>&1 || { tail -5 $B/configure.log >&2; exit 1; }
 grep -E "SONAME_LIB(GNUTLS|FREETYPE|SDL2|MOLTENVK)" include/config.h

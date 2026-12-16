@@ -33,8 +33,9 @@ URL=(
   gstgood     https://gstreamer.freedesktop.org/src/gst-plugins-good/gst-plugins-good-$GST.tar.xz
   gstbad      https://gstreamer.freedesktop.org/src/gst-plugins-bad/gst-plugins-bad-$GST.tar.xz
   gstlibav    https://gstreamer.freedesktop.org/src/gst-libav/gst-libav-$GST.tar.xz
+  libusb      https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.tar.bz2
 )
-ORDER=(syspc gettext pcre2 libffi glib ffmpeg gstreamer gstbase gstgood gstbad gstlibav)
+ORDER=(syspc gettext pcre2 libffi glib ffmpeg gstreamer gstbase gstgood gstbad gstlibav libusb)
 
 fetch() {  # fetch <pkg> -> sets S to the extracted source dir
   local f=$DL/$1-${URL[$1]:t}
@@ -92,6 +93,7 @@ build() {
                  -Dmpegdemux=enabled -Did3tag=enabled -Dasfmux=enabled -Dvideoframe_audiolevel=enabled \
                  -Dapplemedia=enabled ;;
     gstlibav) ms -Ddoc=disabled -Dtests=disabled ;;
+    libusb)   ac --disable-static ;;
   esac
 }
 
